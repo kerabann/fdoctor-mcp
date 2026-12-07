@@ -1,0 +1,14 @@
+data/
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.DS_Store
+.devdata/
+
+.devdata/
+.codex/
+.env
+.env.*
+secrets/
+.pytest_cache/

@@ -1,0 +1,20 @@
+services:
+  fdoctor-mcp:
+    build: .
+    image: fdoctor-mcp:latest
+    container_name: fdoctor-mcp
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/data
+    environment:
+      FD_API_SIGN_SECRET: ${FD_API_SIGN_SECRET:-}
+      FDATA_DIR: /data
+      HOST: 0.0.0.0
+      PORT: "8000"
+      LOG_LEVEL: INFO
+      # Список хостов через запятую, если сервис торчит в интернет за прокси:
+      # ALLOWED_HOSTS: "mcp.example.com"
+      # Проактивный перелогин по возрасту токена, секунды (0 — только по ошибке API):
+      # FD_TOKEN_MAX_AGE: "0"
