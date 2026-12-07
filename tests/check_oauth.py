@@ -9,6 +9,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -182,36 +183,55 @@ def check(origin):
     print("OAuth, 34 tool descriptions, scope enforcement, confirmations and two isolated accounts: OK")
 
 
-def main():
-    with ThreadingHTTPServer(("127.0.0.1", 0), ClinicAPI) as fixture:
-        threading.Thread(target=fixture.serve_forever, daemon=True).start()
-        try:
-            with socket.socket() as listener:
-                listener.bind(("127.0.0.1", 0))
-                port = listener.getsockname()[1]
-            origin = f"http://127.0.0.1:{port}"
-            env = os.environ | {
-                "FD_PUBLIC_ORIGIN": origin, "FD_OAUTH_CLIENT_ID": CLIENT_ID,
-                "FD_OAUTH_CLIENT_SECRET": CLIENT_SECRET, "FD_OAUTH_REDIRECT_URIS": CALLBACK,
-                "FD_API_BASE": f"http://127.0.0.1:{fixture.server_port}/",
-                "FD_API_SIGN_SECRET": secrets.token_urlsafe(32), "HOST": "127.0.0.1", "PORT": str(port),
-            }
-            process = subprocess.Popen([sys.executable, "-m", "fdoctor_mcp.oauth"], env=env)
+async def check_header_mode(origin):
+    password, pid = CARDS["TEST-101"]
+    headers = {"X-Fdoctor-Card-Number": "TEST-101", "X-Fdoctor-Password": password}
+    async with httpx2.AsyncClient(headers=headers) as client:
+        async with streamable_http_client(f"{origin}/mcp", http_client=client) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                assert len((await session.list_tools()).tools) == 34
+                result = await session.call_tool("get_user_info", {})
+                assert result.structured_content["pid"] == pid
+    print("Header mode startup, 34 tools and authenticated profile: OK")
+
+
+def run_server(module, config, check_running):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    origin = f"http://127.0.0.1:{port}"
+    env = os.environ | config | {"FD_PUBLIC_ORIGIN": origin, "HOST": "127.0.0.1", "PORT": str(port)}
+    process = subprocess.Popen([sys.executable, "-m", module], env=env)
+    try:
+        for _ in range(60):
             try:
-                for _ in range(60):
-                    try:
-                        if httpx.get(f"{origin}/healthz", timeout=0.3).status_code == 200:
-                            break
-                    except httpx.TransportError:
-                        if process.poll() is not None:
-                            raise RuntimeError("Pilot server could not start") from None
-                        time.sleep(0.1)
-                else:
-                    raise RuntimeError("Pilot server unavailable")
-                check(origin)
-            finally:
-                process.terminate()
-                process.wait(timeout=10)
+                if httpx.get(f"{origin}/healthz", timeout=0.3).status_code == 200:
+                    break
+            except httpx.TransportError:
+                if process.poll() is not None:
+                    raise RuntimeError(f"{module} could not start") from None
+                time.sleep(0.1)
+        else:
+            raise RuntimeError(f"{module} is unavailable")
+        check_running(origin)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        process.wait(timeout=10)
+
+
+def main():
+    with ThreadingHTTPServer(("127.0.0.1", 0), ClinicAPI) as fixture, tempfile.TemporaryDirectory() as data:
+        threading.Thread(target=fixture.serve_forever, daemon=True).start()
+        config = {
+            "FD_OAUTH_CLIENT_ID": CLIENT_ID, "FD_OAUTH_CLIENT_SECRET": CLIENT_SECRET,
+            "FD_OAUTH_REDIRECT_URIS": CALLBACK, "FD_API_BASE": f"http://127.0.0.1:{fixture.server_port}/",
+            "FD_API_SIGN_SECRET": secrets.token_urlsafe(32), "FDATA_DIR": data, "LOG_LEVEL": "WARNING",
+        }
+        try:
+            run_server("fdoctor_mcp.oauth", config, check)
+            run_server("fdoctor_mcp.server", config, lambda origin: asyncio.run(check_header_mode(origin)))
         finally:
             fixture.shutdown()
 

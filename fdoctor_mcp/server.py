@@ -1650,7 +1650,7 @@ def main() -> None:
         log.warning("ALLOWED_HOSTS не задан — DNS-rebinding protection отключена")
         security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
-    log.info("starting fdoctor-mcp on %s:%s (data=%s)", host, port, store.root)
+    log.info("starting fdoctor-mcp on %s:%s (data=%s)", host, port, header_store().root)
     mcp.run(
         transport="streamable-http",
         host=host,
