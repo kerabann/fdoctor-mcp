@@ -54,7 +54,7 @@ class ClinicAPI(BaseHTTPRequestHandler):
         pass
 
 
-def authorize(origin, card, password, *, wrong_password=False):
+def authorize(origin, card, password, *, wrong_password=False, opaque_origin=False):
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     state = secrets.token_urlsafe(24)
@@ -69,9 +69,20 @@ def authorize(origin, card, password, *, wrong_password=False):
         login = client.get("/authorize", params=params)
         assert login.status_code == 302, login.text
         login_url = login.headers["location"]
-        assert client.post(login_url, data={"card": card, "password": password}).status_code == 403
-        assert client.get(login_url).status_code == 200
-        redirect = client.post(login_url, headers={"Origin": origin}, data={"card": card, "password": password})
+        credentials = {"card": card, "password": password}
+        same_origin = {"Origin": origin, "Sec-Fetch-Site": "same-origin"}
+        assert client.post(login_url, headers=same_origin, data=credentials).status_code == 403
+        form = client.get(login_url)
+        assert form.status_code == 200
+        assert form.headers["Referrer-Policy"] == "same-origin"
+        for invalid_headers in (
+            {"Origin": "null", "Sec-Fetch-Site": "cross-site"},
+            {"Origin": "https://unrelated.example.com", "Sec-Fetch-Site": "same-origin"},
+            {"Origin": "null"},
+        ):
+            assert client.post(login_url, headers=invalid_headers, data=credentials).status_code == 403
+        browser_headers = same_origin | {"Origin": "null"} if opaque_origin else same_origin
+        redirect = client.post(login_url, headers=browser_headers, data=credentials)
         if wrong_password:
             assert redirect.status_code == 401
             assert "location" not in redirect.headers
@@ -114,7 +125,7 @@ def check(origin):
         assert "S256" in metadata["code_challenge_methods_supported"]
     authorize(origin, "TEST-101", secrets.token_urlsafe(18), wrong_password=True)
     for card, (password, pid) in CARDS.items():
-        token = authorize(origin, card, password)
+        token = authorize(origin, card, password, opaque_origin=pid == 202)
         asyncio.run(appointments(origin, token, pid))
     print("OAuth discovery, exact callback, login CSRF, password validation, PKCE, single-use code, authenticated MCP, two isolated accounts: OK")
 

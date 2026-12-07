@@ -217,12 +217,17 @@ def build_server(origin: str, client: OAuthClientInformationFull, api: FdoctorCl
                 '<form method="post"><p><label>Номер карты <input name="card" required maxlength="32" autocomplete="username"></label></p>'
                 '<p><label>Пароль <input name="password" type="password" required maxlength="256" autocomplete="current-password"></label></p>'
                 '<button>Войти и разрешить чтение записей</button></form>',
-                headers=PAGE_HEADERS,
+                headers=PAGE_HEADERS | {"Referrer-Policy": "same-origin"},
             )
             response.set_cookie(cookie, login.nonce, max_age=FLOW_TTL, secure=origin.startswith("https:"),
                                 httponly=True, samesite="strict", path=path)
             return response
-        if request.headers.get("origin") != origin or not secrets.compare_digest(request.cookies.get(cookie, ""), login.nonce):
+        request_origin = request.headers.get("origin")
+        same_origin = request_origin == origin or (
+            request_origin in (None, "null") and request.headers.get("sec-fetch-site") == "same-origin"
+        )
+        has_nonce = secrets.compare_digest(request.cookies.get(cookie, "").encode(), login.nonce.encode())
+        if not same_origin or not has_nonce:
             return error_page("Откройте форму входа заново из ChatGPT.", 403)
         if provider.rate_limited() or len(provider.codes) >= MAX_ACTIVE:
             return error_page("Слишком много попыток. Попробуйте позже.", 429)
