@@ -20,7 +20,12 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 CALLBACK = "https://oauth-client.example.com/callback"
-SCOPE = "appointments:read"
+PILOT_SCOPE = "appointments:read"
+READ_SCOPE = "fdoctor:read"
+WRITE_SCOPE = "fdoctor:write"
+WRITES = {"book_appointment", "cancel_appointment", "send_document_email", "order_tax_deduction",
+          "send_support_message", "send_chat_message"}
+DISPATCHES = []
 CLIENT_ID = "fixture-oauth-client"
 CLIENT_SECRET = secrets.token_urlsafe(32)
 CARDS = {f"TEST-{pid}": (secrets.token_urlsafe(18), pid) for pid in (101, 202)}
@@ -36,8 +41,15 @@ class ClinicAPI(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        assert self.path == "/auth/sign_in-card/"
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.startswith("/feedback/document/send/"):
+            pid = int(self.headers["pid"])
+            assert self.headers["AccessToken"] == f"fixture-{pid}"
+            assert self.path == f"/feedback/document/send/analyses_results/{pid}/"
+            DISPATCHES.append((pid, body["email"]))
+            self.respond({})
+            return
+        assert self.path == "/auth/sign_in-card/"
         account = CARDS.get(body["card_number"])
         if account and secrets.compare_digest(account[0], body["code"]):
             self.respond({"user": {"pid": account[1]}, "access_token": f"fixture-{account[1]}"})
@@ -46,15 +58,18 @@ class ClinicAPI(BaseHTTPRequestHandler):
 
     def do_GET(self):
         pid = int(self.headers["pid"])
-        assert self.path == f"/scheduler/records/active/?pid={pid}"
         assert self.headers["AccessToken"] == f"fixture-{pid}"
+        if self.path == f"/profile/?pid={pid}":
+            self.respond({"user":{"pid": pid}})
+            return
+        assert self.path == f"/scheduler/records/active/?pid={pid}"
         self.respond({"records": [{"id": f"record-{pid}", "date": "2099-01-01"}]})
 
     def log_message(self, *_):
         pass
 
 
-def authorize(origin, card, password, *, wrong_password=False, opaque_origin=False):
+def authorize(origin, card, password, *, scopes=PILOT_SCOPE, wrong_password=False, opaque_origin=False):
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     state = secrets.token_urlsafe(24)
@@ -62,7 +77,7 @@ def authorize(origin, card, password, *, wrong_password=False, opaque_origin=Fal
         params = {
             "client_id": CLIENT_ID, "response_type": "code", "state": state,
             "redirect_uri": CALLBACK, "code_challenge": challenge, "code_challenge_method": "S256",
-            "scope": SCOPE, "resource": f"{origin}/mcp",
+            "scope": scopes, "resource": f"{origin}/mcp",
         }
         denied = client.get("/authorize", params=params | {"redirect_uri": "https://invalid.example.com/callback"})
         assert denied.status_code == 400
@@ -101,21 +116,51 @@ def authorize(origin, card, password, *, wrong_password=False, opaque_origin=Fal
         }
         assert client.post("/token", data=form | {"code_verifier": secrets.token_urlsafe(64)}).status_code == 400
         token = client.post("/token", data=form)
-        assert token.status_code == 200, token.text
+        assert token.status_code == 200
         assert client.post("/token", data=form).status_code == 400
+        assert set(token.json()["scope"].split()) == set(scopes.split())
         return token.json()["access_token"]
 
 
-async def appointments(origin, token, pid):
+def check_scope(result, scope):
+    assert result.is_error
+    challenge = result.meta["mcp/www_authenticate"][0]
+    assert f'scope="{scope}"' in challenge
+
+
+async def check_tools(origin, token, pid, *, read=False, write=False):
     headers = {"Authorization": f"Bearer {token}", "X-Fdoctor-Card-Number": f"TEST-{303-pid}"}
     async with httpx2.AsyncClient(headers=headers) as client:
-        async with streamable_http_client(f"{origin}/mcp", http_client=client) as (read, write):
-            async with ClientSession(read, write) as session:
+        async with streamable_http_client(f"{origin}/mcp", http_client=client) as (reader, writer):
+            async with ClientSession(reader, writer) as session:
                 await session.initialize()
-                assert [tool.name for tool in (await session.list_tools()).tools] == ["list_active_appointments"]
+                tools = (await session.list_tools()).tools
+                assert len(tools) == 34
+                assert {tool.name for tool in tools if not tool.annotations.read_only_hint} == WRITES
+                for tool in tools:
+                    scope = WRITE_SCOPE if tool.name in WRITES else READ_SCOPE
+                    assert tool.meta["securitySchemes"] == [{"type": "oauth2", "scopes": [scope]}]
+
                 result = await session.call_tool("list_active_appointments", {})
-                assert not result.is_error, result
+                assert not result.is_error
                 assert [item["id"] for item in result.structured_content["items"]] == [f"record-{pid}"]
+                profile = await session.call_tool("get_user_info", {})
+                if read:
+                    assert profile.structured_content["pid"] == pid
+                else:
+                    check_scope(profile, READ_SCOPE)
+
+                email_args = {"kind": "analyses_results", "document_id": pid,
+                              "email": "fixture@example.test", "confirm": True}
+                if write:
+                    for name in WRITES:
+                        result = await session.call_tool(name, {} if name != "send_document_email"
+                                                         else email_args | {"confirm": False})
+                        assert result.is_error and "confirm=true" in result.content[0].text
+                    dispatched = await session.call_tool("send_document_email", email_args)
+                    assert dispatched.structured_content["sent"] is True
+                else:
+                    check_scope(await session.call_tool("send_document_email", email_args), WRITE_SCOPE)
 
 
 def check(origin):
@@ -125,11 +170,16 @@ def check(origin):
         assert resource["authorization_servers"] == [origin]
         metadata = client.get("/.well-known/oauth-authorization-server").json()
         assert "S256" in metadata["code_challenge_methods_supported"]
+        assert {PILOT_SCOPE, READ_SCOPE, WRITE_SCOPE} <= set(metadata["scopes_supported"])
     authorize(origin, "TEST-101", secrets.token_urlsafe(18), wrong_password=True)
+    legacy = authorize(origin, "TEST-101", CARDS["TEST-101"][0])
+    asyncio.run(check_tools(origin, legacy, 101))
     for card, (password, pid) in CARDS.items():
-        token = authorize(origin, card, password, opaque_origin=pid == 202)
-        asyncio.run(appointments(origin, token, pid))
-    print("OAuth discovery, exact callback, login CSRF, password validation, PKCE, single-use code, authenticated MCP, two isolated accounts: OK")
+        scopes = READ_SCOPE if pid == 101 else f"{READ_SCOPE} {WRITE_SCOPE}"
+        token = authorize(origin, card, password, scopes=scopes, opaque_origin=pid == 202)
+        asyncio.run(check_tools(origin, token, pid, read=True, write=pid == 202))
+    assert DISPATCHES == [(202, "fixture@example.test")]
+    print("OAuth, 34 tool descriptions, scope enforcement, confirmations and two isolated accounts: OK")
 
 
 def main():

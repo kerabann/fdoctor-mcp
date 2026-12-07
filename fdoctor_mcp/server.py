@@ -17,7 +17,10 @@ import binascii
 import html
 import math
 import re
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import date as _date, datetime, timedelta, timezone
+from functools import cache
 import logging
 import os
 import time
@@ -30,7 +33,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .api import DOC_VIEW_PATHS, ApiError, FdoctorClient
+from .api import BASE_URL, DOC_VIEW_PATHS, ApiError, FdoctorClient
 from .store import Store
 
 log = logging.getLogger("fdoctor_mcp")
@@ -38,8 +41,33 @@ log = logging.getLogger("fdoctor_mcp")
 CARD_HEADER = "x-fdoctor-card-number"
 PASSWORD_HEADER = "x-fdoctor-password"
 
-store = Store(os.getenv("FDATA_DIR", "/data"))
-api = FdoctorClient(os.getenv("FD_API_BASE", "https://app2-api.fdoctor.ru/api/fdma2/"))
+api = FdoctorClient(os.getenv("FD_API_BASE", BASE_URL))
+
+
+@cache
+def header_store() -> Store:
+    return Store(os.getenv("FDATA_DIR", "/data"))
+
+
+@dataclass
+class ClinicSession:
+    token: str
+    patient_id: str | int
+    device: str
+    expires_at: int
+
+
+clinic_session: ContextVar[ClinicSession | None] = ContextVar("clinic_session", default=None)
+
+
+@dataclass(frozen=True)
+class ClinicTool:
+    fn: Callable[..., Any]
+    description: str
+    writes: bool
+
+
+clinic_tools: dict[str, ClinicTool] = {}
 
 _locks: dict[str, asyncio.Lock] = {}
 
@@ -53,6 +81,15 @@ mcp = MCPServer(
         "list_directions — направления с разбивкой на «записан / не записан / запись не требуется»."
     ),
 )
+
+
+def clinic_tool(*, name: str, description: str, writes: bool = False):
+    def register(fn: Callable[..., Any]) -> Callable[..., Any]:
+        mcp.add_tool(fn, name=name, description=description)
+        clinic_tools[name] = ClinicTool(fn, description, writes)
+        return fn
+
+    return register
 
 
 def _lock(card: str) -> asyncio.Lock:
@@ -119,8 +156,20 @@ async def _authorized(
 
     Кэш переиспользуется, пока API не скажет «токен истёк»; тогда — один перелогин.
     """
-    card, password = _creds(ctx.headers)
+    session = clinic_session.get()
+    if session is not None:
+        if session.expires_at <= time.time():
+            raise ToolError("Сессия кабинета истекла. Подключите карту заново.")
+        try:
+            return await call(session.token, session.patient_id, session.device)
+        except ApiError as exc:
+            if exc.is_token_error:
+                session.expires_at = 0
+                raise ToolError("Сессия кабинета истекла. Подключите карту заново.") from None
+            raise ToolError("Кабинет клиники отклонил запрос.") from None
 
+    card, password = _creds(ctx.headers)
+    store = header_store()
     async with _lock(card):
         record = store.token(card)
         device = store.device_id(card)
@@ -149,13 +198,11 @@ async def _authorized(
         return await call(login["access_token"], user.get("pid"), device)
 
 
-@mcp.tool(
+@clinic_tool(
     name="get_user_info",
     description=(
         "Возвращает информацию о пользователе из личного кабинета «Семейный доктор»: "
-        "pid (номер карты), ФИО, телефон, e-mail, баланс, программу, привилегии и т.д. "
-        "Авторизация выполняется автоматически по заголовкам "
-        "X-Fdoctor-Card-Number и X-Fdoctor-Password."
+        "pid (номер карты), ФИО, телефон, e-mail, баланс, программу, привилегии и т.д."
     ),
 )
 async def get_user_info(ctx: Context) -> dict[str, Any]:
@@ -191,7 +238,7 @@ def _direction_status(item: dict[str, Any]) -> str:
     return "no_booking_required"
 
 
-@mcp.tool(
+@clinic_tool(
     name="list_directions",
     description=(
         "Возвращает направления (referrals) из личного кабинета «Семейный доктор», "
@@ -294,7 +341,7 @@ def _slim_groups(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-@mcp.tool(
+@clinic_tool(
     name="list_analyses",
     description=(
         "Список результатов анализов из медкарты «Семейного доктора»: название, группа, "
@@ -331,7 +378,7 @@ async def list_analyses(
     return result
 
 
-@mcp.tool(
+@clinic_tool(
     name="get_analysis",
     description=(
         "Детали результата анализа: показатели, сгруппированные по блокам (название, значение, "
@@ -357,7 +404,7 @@ async def get_analysis(ctx: Context, analyze_id: str) -> dict[str, Any]:
     return out
 
 
-@mcp.tool(
+@clinic_tool(
     name="get_analysis_param",
     description=(
         "История одного показателя по времени (динамика): значения, единицы, референсный "
@@ -444,7 +491,7 @@ async def _all_instrumental(token: str, pid: Any, device: str) -> list[dict[str,
         offset += len(chunk)
 
 
-@mcp.tool(
+@clinic_tool(
     name="list_instrumental",
     description=(
         "Инструментальные обследования (КТ, МРТ, УЗИ, рентген, ЭКГ) из медкарты: дата, вид, "
@@ -481,7 +528,7 @@ async def list_instrumental(
     return result
 
 
-@mcp.tool(
+@clinic_tool(
     name="get_instrumental",
     description=(
         "Протокол инструментального обследования целиком: расшифрованный текст заключения "
@@ -618,7 +665,7 @@ def _visit_services(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-@mcp.tool(
+@clinic_tool(
     name="list_visits",
     description=(
         "История посещений врачей: дата, врач, специальность, клиника, рейтинг и состав "
@@ -655,7 +702,7 @@ async def list_visits(
     return result
 
 
-@mcp.tool(
+@clinic_tool(
     name="get_visit",
     description=(
         "Полная информация о визите: протоколы (текст рекомендаций/итогов и PDF), результаты "
@@ -807,7 +854,7 @@ async def _clinics_list(token: str, pid: Any, device: str) -> list[dict[str, Any
     return await api.clinics(token, pid, device)
 
 
-@mcp.tool(
+@clinic_tool(
     name="list_active_appointments",
     description=(
         "Предстоящие записи на приём: дата и время, врач, специальность, клиника с адресом, "
@@ -841,7 +888,7 @@ async def list_active_appointments(ctx: Context) -> dict[str, Any]:
     }
 
 
-@mcp.tool(
+@clinic_tool(
     name="find_doctors",
     description=(
         "Поиск врачей по фамилии или специальности (например, «кардиолог», «Лукьянчиков»). "
@@ -886,7 +933,7 @@ async def find_doctors(
     }
 
 
-@mcp.tool(
+@clinic_tool(
     name="get_doctor",
     description=(
         "Карточка врача: ФИО, рейтинг, стаж, фото (URL), специальности, цены приёма, "
@@ -938,7 +985,7 @@ async def get_doctor(ctx: Context, doctor_id: int) -> dict[str, Any]:
     })
 
 
-@mcp.tool(
+@clinic_tool(
     name="get_doctor_photo",
     description=(
         "Возвращает фотографию врача картинкой (MCP Image): скачивает аватар из карточки врача. "
@@ -960,7 +1007,7 @@ async def get_doctor_photo(ctx: Context, doctor_id: int):
     return Image(data=raw, format=fmt)
 
 
-@mcp.tool(
+@clinic_tool(
     name="list_clinics",
     description=(
         "Каталог клиник: адрес, метро, телефон, координаты. Если передать near_lat/near_lng "
@@ -989,7 +1036,7 @@ async def list_clinics(
     return {"count": len(out), "clinics": out}
 
 
-@mcp.tool(
+@clinic_tool(
     name="find_slots",
     description=(
         "Свободные слоты на приём. Можно задать врача (id или фамилию), специальность (id или "
@@ -1138,8 +1185,9 @@ async def find_slots(
     }
 
 
-@mcp.tool(
+@clinic_tool(
     name="book_appointment",
+    writes=True,
     description=(
         "Создаёт запись на приём по schedule_id из find_slots. Это реальная запись в клинику: "
         "вызывайте только по явной просьбе пользователя и с confirm=true. duration берите из "
@@ -1176,8 +1224,9 @@ async def book_appointment(
     })
 
 
-@mcp.tool(
+@clinic_tool(
     name="cancel_appointment",
+    writes=True,
     description=(
         "Отменяет запись по record_id (id из list_active_appointments). Требует confirm=true."
     ),
@@ -1205,7 +1254,7 @@ def _clean(value: Any) -> Any:
     return value
 
 
-@mcp.tool(
+@clinic_tool(
     name="list_prescriptions",
     description=(
         "Назначения врача: активные (scope=active) или история (scope=history). "
@@ -1238,7 +1287,7 @@ async def list_prescriptions(
     return result
 
 
-@mcp.tool(
+@clinic_tool(
     name="prescription_reasons",
     description="Справочник причин отмены/изменения назначения и ссылка на соглашение.",
 )
@@ -1248,7 +1297,7 @@ async def prescription_reasons(ctx: Context) -> dict[str, Any]:
     )
 
 
-@mcp.tool(
+@clinic_tool(
     name="list_documents",
     description=(
         "Документы медкарты: kind = all | medical_card_extract | analyses_results | "
@@ -1281,15 +1330,16 @@ async def list_documents(
     return result
 
 
-@mcp.tool(
+@clinic_tool(
     name="send_document_email",
+    writes=True,
     description=(
         "Отправляет готовый документ (выписку, справку, результат) на e-mail. "
-        "kind — как в list_documents, document_id — id документа."
+        "kind — как в list_documents, document_id — id документа. В OAuth требуется confirm=true."
     ),
 )
 async def send_document_email(
-    ctx: Context, kind: str, document_id: int, email: str
+    ctx: Context, kind: str, document_id: int, email: str, confirm: bool = False,
 ) -> dict[str, Any]:
     if kind not in DOC_VIEW_PATHS or kind == "all":
         raise ToolError("Укажите конкретный kind документа (не all)")
@@ -1301,8 +1351,9 @@ async def send_document_email(
     return {"sent": True, "kind": kind, "document_id": document_id, "email": email}
 
 
-@mcp.tool(
+@clinic_tool(
     name="order_tax_deduction",
+    writes=True,
     description=(
         "Заказывает справку для налогового вычета за год (years). Нужен ИНН плательщика (inn). "
         "ФИО, дата рождения, e-mail и телефон по умолчанию берутся из профиля. Это реальная "
@@ -1322,43 +1373,40 @@ async def order_tax_deduction(
     if not confirm:
         raise ToolError("Заявка не отправлена: нужен confirm=true (это реальный заказ справки)")
 
-    profile = await _authorized(ctx, lambda t, p, d: api.profile(t, p, d), action="profile")
-    user = profile.get("user") or {}
-    card, _ = _creds(ctx.headers)
-    device = store.device_id(card)
+    async def order(token: str, pid: Any, device: str) -> dict[str, Any]:
+        profile = await api.profile(token, pid, device)
+        user = profile.get("user") or {}
+        payload = {
+            "payer_pid": user.get("pid"),
+            "payer_f": user.get("last_name"),
+            "payer_i": user.get("first_name"),
+            "payer_o": user.get("patronymic"),
+            "payer_birthday": user.get("birthday"),
+            "payer_inn": inn,
+            "patients": [{
+                "pid": user.get("pid"),
+                "f": user.get("last_name"),
+                "i": user.get("first_name"),
+                "o": user.get("patronymic"),
+                "birthday": user.get("birthday"),
+                "inn": inn,
+                "relation": "Я",
+            }],
+            "years": str(year),
+            "email": email or user.get("email"),
+            "phone": phone or user.get("phone"),
+            "comment": comment,
+            "agree": True,
+            "device": device,
+        }
+        payload = {k: v for k, v in payload.items() if v is not None}
+        result = await api.order_tax_deduction(token, pid, device, payload)
+        return {"ordered": True, "year": str(year), "email": payload.get("email"), "result": _clean(result)}
 
-    payload = {
-        "payer_pid": user.get("pid"),
-        "payer_f": user.get("last_name"),
-        "payer_i": user.get("first_name"),
-        "payer_o": user.get("patronymic"),
-        "payer_birthday": user.get("birthday"),
-        "payer_inn": inn,
-        "patients": [{
-            "pid": user.get("pid"),
-            "f": user.get("last_name"),
-            "i": user.get("first_name"),
-            "o": user.get("patronymic"),
-            "birthday": user.get("birthday"),
-            "inn": inn,
-            "relation": "Я",
-        }],
-        "years": str(year),
-        "email": email or user.get("email"),
-        "phone": phone or user.get("phone"),
-        "comment": comment,
-        "agree": True,
-        "device": device,
-    }
-    payload = {k: v for k, v in payload.items() if v is not None}
-
-    result = await _authorized(
-        ctx, lambda t, p, d: api.order_tax_deduction(t, p, d, payload), action="tax deduction"
-    )
-    return {"ordered": True, "year": str(year), "email": payload.get("email"), "result": _clean(result)}
+    return await _authorized(ctx, order, action="tax deduction")
 
 
-@mcp.tool(
+@clinic_tool(
     name="list_support_themes",
     description="Темы обращений в поддержку (медицинский вопрос, техническая поддержка, жалоба и т.д.).",
 )
@@ -1369,8 +1417,9 @@ async def list_support_themes(ctx: Context) -> dict[str, Any]:
     return {"count": len(themes), "themes": themes}
 
 
-@mcp.tool(
+@clinic_tool(
     name="send_support_message",
+    writes=True,
     description=(
         "Отправляет сообщение в поддержку «Семейного доктора» по теме theme_id "
         "(из list_support_themes). Это реальное обращение — нужен confirm=true."
@@ -1391,7 +1440,7 @@ async def send_support_message(
 
 # ------------------------------------------------- электронная очередь
 
-@mcp.tool(
+@clinic_tool(
     name="eq_schedule",
     description=(
         "Электронная очередь: доступные кабинеты, врачи и специальности в клинике "
@@ -1402,7 +1451,7 @@ async def eq_schedule(ctx: Context) -> dict[str, Any]:
     return _clean(await _authorized(ctx, lambda t, p, d: api.eq_schedule(t, p, d), action="eq schedule"))
 
 
-@mcp.tool(
+@clinic_tool(
     name="eq_family_passes",
     description="Электронная очередь: карты/пропуска членов семьи, доступные для регистрации.",
 )
@@ -1412,7 +1461,7 @@ async def eq_family_passes(ctx: Context) -> dict[str, Any]:
 
 # ------------------------------------------------- чат с врачом
 
-@mcp.tool(
+@clinic_tool(
     name="list_chats",
     description="Список чатов с врачами/клиникой: последнее сообщение, непрочитанные, участники.",
 )
@@ -1425,7 +1474,7 @@ async def list_chats(ctx: Context, top: int = 20, type_chat_id: int = 0) -> dict
     return {"count": len(chats), "chats": _clean(chats)}
 
 
-@mcp.tool(
+@clinic_tool(
     name="get_chat_messages",
     description="Сообщения чата по chat_id (из list_chats): текст, автор, время, вложения.",
 )
@@ -1436,8 +1485,9 @@ async def get_chat_messages(ctx: Context, chat_id: int, top: int | None = None) 
     return _clean(data if isinstance(data, dict) else {"messages": data})
 
 
-@mcp.tool(
+@clinic_tool(
     name="send_chat_message",
+    writes=True,
     description=(
         "Отправляет сообщение в чат с врачом. Это реальное сообщение — нужен confirm=true."
     ),
@@ -1457,7 +1507,7 @@ async def send_chat_message(
 
 # ------------------------------------------------- заявки в СК и витрина
 
-@mcp.tool(
+@clinic_tool(
     name="list_sk_requests",
     description="Заявки на согласование услуг со страховыми компаниями (СК): список и статусы.",
 )
@@ -1469,7 +1519,7 @@ async def list_sk_requests(ctx: Context) -> dict[str, Any]:
     return _clean({"requests": requests.get("requests") or [], "statuses": states.get("statuses") or []})
 
 
-@mcp.tool(
+@clinic_tool(
     name="showcase",
     description=(
         "Витрина услуг: без параметров — группы услуг; group_id — услуги группы; "
@@ -1492,7 +1542,7 @@ async def showcase(
     return _clean(await _authorized(ctx, lambda t, p, d: api.showcase_groups(t, p, d), action="showcase"))
 
 
-@mcp.tool(
+@clinic_tool(
     name="list_promotions",
     description=(
         "Акции сети «Семейный доктор»: название, описание, срок действия, ссылка на страницу, "
@@ -1546,7 +1596,7 @@ async def list_promotions(
 
 # ------------------------------------------------- счета
 
-@mcp.tool(
+@clinic_tool(
     name="list_receipts",
     description="Счета (invoice), договоры (contract) и сметы (estimate) из раздела услуг.",
 )
@@ -1559,7 +1609,7 @@ async def list_receipts(ctx: Context) -> dict[str, Any]:
     })
 
 
-@mcp.tool(
+@clinic_tool(
     name="get_receipt",
     description=(
         "Детали счёта по receipt_id: kind = invoice | contract | estimate | course | analyzes | debt."

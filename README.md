@@ -162,7 +162,7 @@ Dockerfile, docker-compose.yml, pyproject.toml
 
 ## Подключение к облачному Dot
 
-См. [пилот OAuth для Dot](docs/DOT.md).
+См. [подключение по OAuth для Dot](docs/DOT.md).
 
 ## Запуск
 

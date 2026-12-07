@@ -1,4 +1,4 @@
-"""Read-only OAuth pilot for accessing appointments through a remote MCP client."""
+"""OAuth transport for the shared fdoctor tools."""
 
 from __future__ import annotations
 
@@ -25,17 +25,21 @@ from mcp.server.auth.provider import (
     construct_redirect_uri,
 )
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, InputRequiredResult, TextContent, ToolAnnotations
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from .api import BASE_URL, ApiError, FdoctorClient
+from .api import ApiError
+from .server import ClinicSession, api, clinic_session, clinic_tools
 
-SCOPE = "appointments:read"
+PILOT_SCOPE = "appointments:read"
+READ_SCOPE = "fdoctor:read"
+WRITE_SCOPE = "fdoctor:write"
+SCOPES = (PILOT_SCOPE, READ_SCOPE, WRITE_SCOPE)
 SESSION_TTL = 45 * 60
 FLOW_TTL = 5 * 60
 CODE_TTL = 60
@@ -55,14 +59,6 @@ class LoginRequest:
     params: AuthorizationParams
     expires_at: float
     nonce: str
-
-
-@dataclass
-class ClinicSession:
-    token: str
-    patient_id: str | int
-    device: str
-    expires_at: int
 
 
 class FdoctorOAuth:
@@ -89,7 +85,7 @@ class FdoctorOAuth:
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         self.prune()
-        if params.resource not in (None, self.resource) or set(params.scopes or [SCOPE]) != {SCOPE}:
+        if params.resource not in (None, self.resource) or set(params.scopes or ()) - set(SCOPES):
             raise AuthorizeError("invalid_request", "Invalid resource or scope")
         if len(self.pending) >= MAX_ACTIVE:
             raise AuthorizeError("temporarily_unavailable", "Retry later")
@@ -118,10 +114,10 @@ class FdoctorOAuth:
         if ttl <= 0 or len(self.sessions) >= MAX_ACTIVE:
             raise TokenError("invalid_grant", "Please reconnect the plugin")
         token = secrets.token_urlsafe(32)
-        access = AccessToken(token=token, client_id=grant[0].client_id, scopes=[SCOPE],
+        access = AccessToken(token=token, client_id=grant[0].client_id, scopes=grant[0].scopes,
                              expires_at=session.expires_at, resource=self.resource)
         self.sessions[token] = (access, session)
-        return OAuthToken(access_token=token, expires_in=ttl, scope=SCOPE)
+        return OAuthToken(access_token=token, expires_in=ttl, scope=" ".join(access.scopes))
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         grant = self.sessions.get(token)
@@ -151,7 +147,7 @@ class FdoctorOAuth:
         params = login.params
         code = secrets.token_urlsafe(32)
         self.codes[code] = (AuthorizationCode(
-            code=code, scopes=[SCOPE], expires_at=time.time() + CODE_TTL,
+            code=code, scopes=params.scopes or [PILOT_SCOPE], expires_at=time.time() + CODE_TTL,
             client_id=login.client_id, code_challenge=params.code_challenge,
             redirect_uri=params.redirect_uri,
             redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
@@ -182,18 +178,73 @@ async def read_credentials(request: Request) -> tuple[str, str]:
     return card, password
 
 
-def build_server(origin: str, client: OAuthClientInformationFull, api: FdoctorClient) -> MCPServer:
+
+class OAuthToolServer(MCPServer):
+    def __init__(self, provider: FdoctorOAuth) -> None:
+        super().__init__(
+            "fdoctor",
+            instructions=(
+                "Доступ к личному кабинету «Семейный доктор» по привязанной карте. "
+                "Запись на приём, отмена, отправка сообщений и документов, заказ справок "
+                "требуют явного подтверждения пользователя перед вызовом с confirm=true."
+            ),
+            auth=AuthSettings(
+                issuer_url=provider.origin,
+                resource_server_url=provider.resource,
+                validate_token_resource=True,
+                client_registration_options=ClientRegistrationOptions(
+                    valid_scopes=list(SCOPES), default_scopes=[PILOT_SCOPE],
+                ),
+                revocation_options=RevocationOptions(enabled=True),
+            ),
+            auth_server_provider=provider,
+        )
+        self.provider = provider
+        for name, tool in clinic_tools.items():
+            scope = WRITE_SCOPE if tool.writes else READ_SCOPE
+            self.add_tool(
+                tool.fn, name=name, description=tool.description,
+                annotations=ToolAnnotations(
+                    readOnlyHint=not tool.writes, destructiveHint=tool.writes, openWorldHint=tool.writes,
+                ),
+                meta={"securitySchemes": [{"type": "oauth2", "scopes": [scope]}]},
+            )
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], context: Context | None = None,
+    ) -> CallToolResult | InputRequiredResult:
+        tool = clinic_tools.get(name)
+        if tool is None:
+            raise ToolError("Инструмент недоступен.")
+        token = get_access_token()
+        grant = self.provider.sessions.get(token.token) if token else None
+        if grant is None or grant[1].expires_at <= time.time():
+            raise ToolError("Подключите медицинскую карту заново в настройках плагина.")
+
+        access, session = grant
+        scope = WRITE_SCOPE if tool.writes else READ_SCOPE
+        legacy_appointments = name == "list_active_appointments" and PILOT_SCOPE in access.scopes
+        if scope not in access.scopes and not legacy_appointments:
+            metadata = f"{self.provider.origin}/.well-known/oauth-protected-resource/mcp"
+            challenge = f'Bearer resource_metadata="{metadata}", error="insufficient_scope", scope="{scope}"'
+            return CallToolResult(
+                is_error=True,
+                content=[TextContent(type="text", text="Разрешите новый доступ к карте в настройках подключения.")],
+                _meta={"mcp/www_authenticate": [challenge]},
+            )
+        if tool.writes and arguments.get("confirm") is not True:
+            raise ToolError("Действие не выполнено: требуется явное подтверждение пользователя и confirm=true.")
+
+        binding = clinic_session.set(session)
+        try:
+            return await super().call_tool(name, arguments, context)
+        finally:
+            clinic_session.reset(binding)
+
+
+def build_server(origin: str, client: OAuthClientInformationFull) -> MCPServer:
     provider = FdoctorOAuth(origin, client)
-    server = MCPServer(
-        "fdoctor", instructions="Предстоящие записи привязанной карты «Семейного доктора».",
-        auth=AuthSettings(
-            issuer_url=origin, resource_server_url=provider.resource, validate_token_resource=True,
-            required_scopes=[SCOPE],
-            client_registration_options=ClientRegistrationOptions(valid_scopes=[SCOPE], default_scopes=[SCOPE]),
-            revocation_options=RevocationOptions(enabled=True),
-        ),
-        auth_server_provider=provider,
-    )
+    server = OAuthToolServer(provider)
 
     @server.custom_route("/healthz", methods=["GET"])
     async def health(_: Request) -> JSONResponse:
@@ -217,15 +268,24 @@ def build_server(origin: str, client: OAuthClientInformationFull, api: FdoctorCl
                 "Referrer-Policy": "same-origin",
                 "Content-Security-Policy": f"{PAGE_CSP}; form-action 'self' {callback_origin}",
             }
+            scopes = login.params.scopes or [PILOT_SCOPE]
+            permissions = []
+            if READ_SCOPE in scopes:
+                permissions.append("читать данные медицинского кабинета, включая записи, анализы и документы")
+            elif PILOT_SCOPE in scopes:
+                permissions.append("читать предстоящие записи")
+            if WRITE_SCOPE in scopes:
+                permissions.append("выполнять подтверждённые действия, включая запись на приём и отправку сообщений")
+            consent = escape(" и ".join(permissions))
             response = HTMLResponse(
                 '<!doctype html><html lang="ru"><meta charset="utf-8">'
                 '<meta name="viewport" content="width=device-width, initial-scale=1">'
                 '<title>Подключить карту к fdoctor-mcp</title>'
                 '<h1>Подключить карту к fdoctor-mcp</h1>'
-                '<p>Этот сервис проверит учётную запись в «Семейном докторе» и разрешит ChatGPT читать предстоящие записи.</p>'
+                f'<p>Сервис проверит учётную запись в «Семейном докторе» и разрешит ChatGPT {consent}.</p>'
                 '<form method="post"><p><label>Номер карты <input name="card" required maxlength="32" autocomplete="username"></label></p>'
                 '<p><label>Пароль <input name="password" type="password" required maxlength="256" autocomplete="current-password"></label></p>'
-                '<button>Войти и разрешить чтение записей</button></form>',
+                '<button>Войти и разрешить доступ</button></form>',
                 headers=form_headers,
             )
             response.set_cookie(cookie, login.nonce, max_age=FLOW_TTL, secure=secure_cookie,
@@ -261,28 +321,6 @@ def build_server(origin: str, client: OAuthClientInformationFull, api: FdoctorCl
         response.delete_cookie(cookie, path=path, secure=secure_cookie, httponly=True, samesite="strict")
         return response
 
-    @server.tool(
-        description="Показывает предстоящие записи только на привязанной медицинской карте.",
-        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True),
-    )
-    async def list_active_appointments() -> dict[str, Any]:
-        token = get_access_token()
-        current = provider.sessions.get(token.token) if token else None
-        if not current or current[1].expires_at <= time.time():
-            raise ToolError("Подключите медицинскую карту заново в настройках плагина.")
-        session = current[1]
-        try:
-            items = await api.active_appointments(session.token, session.patient_id, session.device)
-        except ApiError as error:
-            if error.is_token_error and token is not None:
-                await provider.revoke_token(token)
-                raise ToolError("Сессия кабинета истекла. Подключите карту заново.") from None
-            raise ToolError("Не удалось получить записи из кабинета.") from None
-        return {"count": len(items), "items": [
-            {field: item[field] for field in ("id", "date", "duration", "due_date") if field in item}
-            for item in items
-        ]}
-
     return server
 
 
@@ -302,15 +340,14 @@ def main() -> None:
     client = OAuthClientInformationFull(
         client_id=os.environ["FD_OAUTH_CLIENT_ID"], client_secret=client_secret, redirect_uris=callbacks,
         token_endpoint_auth_method="client_secret_post", grant_types=["authorization_code"],
-        response_types=["code"], scope=SCOPE,
+        response_types=["code"], scope=" ".join(SCOPES),
     )
     logging.basicConfig(level=logging.WARNING)
     for name in ("httpx", "httpcore", "uvicorn.access"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
-    api = FdoctorClient(os.getenv("FD_API_BASE", BASE_URL))
     port = int(os.getenv("PORT", "8000"))
-    server = build_server(origin, client, api)
+    server = build_server(origin, client)
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=[parsed.netloc, f"127.0.0.1:{port}", f"localhost:{port}"],

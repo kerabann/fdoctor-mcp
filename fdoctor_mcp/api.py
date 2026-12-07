@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import time
 from typing import Any
 
@@ -36,6 +37,13 @@ class ApiError(RuntimeError):
     @property
     def is_token_error(self) -> bool:
         return self.code in TOKEN_ERRORS
+
+
+def _path_id(value: str | int) -> str:
+    identifier = str(value)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identifier):
+        raise ApiError(-3, "Некорректный идентификатор записи")
+    return identifier
 
 
 def make_sign(device: str, ts_ms: int | None = None) -> str:
@@ -230,7 +238,7 @@ class FdoctorClient:
     ) -> dict[str, Any]:
         """GET analyzes/{id}/ -> анализ с показателями (results) и файлами (files)."""
         result = await self._request(
-            "GET", f"analyzes/{analysis_id}/", device=device, token=token, pid=pid
+            "GET", f"analyzes/{_path_id(analysis_id)}/", device=device, token=token, pid=pid
         )
         if not isinstance(result, dict) or "id" not in result:
             raise ApiError(-3, "Неожиданный ответ analyzes/{id}/", result)
@@ -241,7 +249,7 @@ class FdoctorClient:
     ) -> list[dict[str, Any]]:
         """GET analyzes/params/{paramId}/ -> история показателя по времени."""
         result = await self._request(
-            "GET", f"analyzes/params/{param_id}/", device=device, token=token, pid=pid
+            "GET", f"analyzes/params/{_path_id(param_id)}/", device=device, token=token, pid=pid
         )
         if not isinstance(result, list):
             raise ApiError(-3, "Неожиданный ответ analyzes/params/", result)
@@ -336,7 +344,7 @@ class FdoctorClient:
     ) -> dict[str, Any]:
         """GET visits/{id}/ -> {visit: {...}}."""
         result = await self._request(
-            "GET", f"visits/{visit_id}/", device=device, token=token, pid=pid
+            "GET", f"visits/{_path_id(visit_id)}/", device=device, token=token, pid=pid
         )
         visit = result.get("visit") if isinstance(result, dict) else None
         if not isinstance(visit, dict):
