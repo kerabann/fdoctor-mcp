@@ -40,10 +40,11 @@ SESSION_TTL = 45 * 60
 FLOW_TTL = 5 * 60
 CODE_TTL = 60
 MAX_ACTIVE = 256
+PAGE_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
 PAGE_HEADERS = {
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
-    "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    "Content-Security-Policy": f"{PAGE_CSP}; form-action 'none'",
     "X-Content-Type-Options": "nosniff",
 }
 
@@ -205,9 +206,17 @@ def build_server(origin: str, client: OAuthClientInformationFull, api: FdoctorCl
         login = provider.pending.get(flow)
         if login is None:
             return error_page("Ссылка истекла. Подключите плагин заново в ChatGPT.", 400)
-        cookie = f"__Secure-fdoctor-{flow}"
+        secure_cookie = origin.startswith("https:")
+        cookie_prefix = "__Secure-fdoctor" if secure_cookie else "fdoctor"
+        cookie = f"{cookie_prefix}-{flow}"
         path = f"/oauth/login/{flow}"
         if request.method == "GET":
+            callback = urlsplit(str(login.params.redirect_uri))
+            callback_origin = f"{callback.scheme}://{callback.netloc}"
+            form_headers = PAGE_HEADERS | {
+                "Referrer-Policy": "same-origin",
+                "Content-Security-Policy": f"{PAGE_CSP}; form-action 'self' {callback_origin}",
+            }
             response = HTMLResponse(
                 '<!doctype html><html lang="ru"><meta charset="utf-8">'
                 '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -217,9 +226,9 @@ def build_server(origin: str, client: OAuthClientInformationFull, api: FdoctorCl
                 '<form method="post"><p><label>Номер карты <input name="card" required maxlength="32" autocomplete="username"></label></p>'
                 '<p><label>Пароль <input name="password" type="password" required maxlength="256" autocomplete="current-password"></label></p>'
                 '<button>Войти и разрешить чтение записей</button></form>',
-                headers=PAGE_HEADERS | {"Referrer-Policy": "same-origin"},
+                headers=form_headers,
             )
-            response.set_cookie(cookie, login.nonce, max_age=FLOW_TTL, secure=origin.startswith("https:"),
+            response.set_cookie(cookie, login.nonce, max_age=FLOW_TTL, secure=secure_cookie,
                                 httponly=True, samesite="strict", path=path)
             return response
         request_origin = request.headers.get("origin")
@@ -249,7 +258,7 @@ def build_server(origin: str, client: OAuthClientInformationFull, api: FdoctorCl
 
         redirect = provider.complete(login, ClinicSession(token, pid, device, int(time.time()) + SESSION_TTL))
         response = RedirectResponse(redirect, status_code=303, headers=PAGE_HEADERS)
-        response.delete_cookie(cookie, path=path)
+        response.delete_cookie(cookie, path=path, secure=secure_cookie, httponly=True, samesite="strict")
         return response
 
     @server.tool(

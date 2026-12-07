@@ -75,6 +75,8 @@ def authorize(origin, card, password, *, wrong_password=False, opaque_origin=Fal
         form = client.get(login_url)
         assert form.status_code == 200
         assert form.headers["Referrer-Policy"] == "same-origin"
+        assert "form-action 'self' https://oauth-client.example.com" in form.headers["Content-Security-Policy"]
+        assert form.headers["Set-Cookie"].startswith("fdoctor-")
         for invalid_headers in (
             {"Origin": "null", "Sec-Fetch-Site": "cross-site"},
             {"Origin": "https://unrelated.example.com", "Sec-Fetch-Site": "same-origin"},
